@@ -1,0 +1,108 @@
+name: Build AvenCode APK
+
+on:
+  push:
+    paths:
+      - 'avencode-source-v1.0.zip'
+      - 'avencode-source-v2.0.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      source_version:
+        description: 'AvenCode source version to build'
+        required: true
+        type: choice
+        options:
+          - '1.0'
+          - '2.0'
+        default: '2.0'
+
+permissions:
+  contents: read
+
+env:
+  CI: true
+
+jobs:
+  build:
+    name: Build AvenCode ${{ github.event.inputs.source_version || 'auto' }} APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select source archive
+        id: source
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VERSION="${{ inputs.source_version }}"
+          else
+            CHANGED="$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")"
+            if grep -qx 'avencode-source-v1.0.zip' <<< "$CHANGED"; then
+              VERSION='1.0'
+            else
+              VERSION='2.0'
+            fi
+          fi
+          ARCHIVE="avencode-source-v${VERSION}.zip"
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "Source archive not found: $ARCHIVE"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+          echo "Selected $ARCHIVE"
+
+      - name: Validate and extract source
+        shell: bash
+        run: |
+          unzip -t "${{ steps.source.outputs.archive }}"
+          mkdir -p app-source
+          unzip -q "${{ steps.source.outputs.archive }}" -d app-source
+          test -s app-source/package.json || { echo 'package.json missing from ZIP root'; exit 1; }
+          test -s app-source/capacitor.config.json || { echo 'capacitor.config.json missing from ZIP root'; exit 1; }
+          test -s app-source/www/index.html || { echo 'www/index.html missing from ZIP'; exit 1; }
+          cp -a app-source/. .
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Create Android project
+        run: npx cap add android
+
+      - name: Generate launcher icons
+        run: npm run icons:android
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Verify Gradle wrapper
+        shell: bash
+        run: |
+          test -f android/gradlew || { echo 'Gradle wrapper was not generated'; exit 1; }
+          chmod +x android/gradlew
+          test -d "$ANDROID_HOME" || { echo 'Android SDK not found on runner'; exit 1; }
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvenCode-${{ steps.source.outputs.version }}-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
